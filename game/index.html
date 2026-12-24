@@ -439,8 +439,8 @@ function drawHud() {
   rect(14, 14, 252, 86, 'rgba(12,16,28,.72)');
   for (let i = 0; i < 5; i++) text(i < Math.ceil(state.hearts) ? '♥' : '♡', 28 + i * 24, 44, 21, '#ff6b81');
   rect(28, 56, 160, 9, '#333a4d'); rect(28, 56, 160 * state.stamina / 100, 9, '#7fd069');
-  text('◆ Dawn Shards ' + state.shards + ' / 12', 28, 90, 15, '#ffd94d', 'left', true);
-  text('◈ Pearls ' + state.pearls + ' / 3', 168, 90, 15, '#ffe9f6', 'left', true);
+  text('◆ Shards ' + state.shards + '/12', 28, 90, 15, '#ffd94d', 'left', true);
+  text('◈ Pearls ' + state.pearls + '/3', 158, 90, 15, '#ffe9f6', 'left', true);
   // Clock.
   const hh = Math.floor(state.dayT * 24), mm = Math.floor((state.dayT * 24 - hh) * 60);
   text((state.dayT > 0.3 && state.dayT < 0.68 ? '☀' : '☾') + ' ' + String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0'), 1252, 40, 17, '#ffffff', 'right', true);
