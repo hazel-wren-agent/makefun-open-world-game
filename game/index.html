@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Aurelia Vale — Shards of the Dawn Bell</title>
+<style>
+  html, body { margin:0; padding:0; background:#10131f; height:100%; overflow:hidden; }
+  #stage { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; }
+  canvas { background:#79a85b; box-shadow:0 0 60px rgba(0,0,0,.6); }
+  #hint { position:absolute; left:50%; bottom:10px; transform:translateX(-50%); color:#cfd6e4;
+          font:13px/1.4 system-ui, sans-serif; opacity:.75; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="view" width="1280" height="720"></canvas></div>
+<div id="hint">WASD / arrows move &nbsp;·&nbsp; Shift sprint &nbsp;·&nbsp; E talk / mount &nbsp;·&nbsp; Space dash &nbsp;·&nbsp; M map</div>
+<script>
+'use strict';
+/* =====================================================================
+   Aurelia Vale — Shards of the Dawn Bell
+   A hand-drawn open-world adventure in one file. Explore five biomes,
+   help three villagers, gather the twelve Dawn Shards on foot or on
+   horseback, and ring the Dawn Bell above the vale.
+   ===================================================================== */
+
+// ---------- deterministic random ----------
+function mulberry(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const params = new URLSearchParams(location.search);
+const SEED = Number(params.get('seed') || 7);
+const rng = mulberry(SEED * 7919 + 13);
+
+// ---------- world layout ----------
+const WORLD_W = 3600, WORLD_H = 2520;
+const VIEW_W = 1280, VIEW_H = 720;
+
+// Biome test by position: snow north-east, desert south-east,
+// lake south-west, pine forest north-west, meadow in the middle.
+function biomeAt(x, y) {
+  const dx = (x - WORLD_W / 2) / (WORLD_W / 2);
+  const dy = (y - WORLD_H / 2) / (WORLD_H / 2);
+  const lakeCx = -0.62, lakeCy = 0.55;
+  if (Math.hypot(x - (lakeCx * WORLD_W / 2 + WORLD_W / 2), y - (lakeCy * WORLD_H / 2 + WORLD_H / 2)) < 330) return 'lake';
+  if (dx > 0.25 && dy < -0.25) return 'snow';
+  if (dx > 0.22 && dy > 0.28) return 'desert';
+  if (dx < -0.30 && dy < -0.22) return 'forest';
+  return 'meadow';
+}
+const BIOME_FILL = { meadow: '#7fae56', forest: '#4d7d43', desert: '#e0bd76', snow: '#e9eef2', lake: '#4f83b8' };
+
+// Landmarks the route visits, in story order.
+const LANDMARKS = [
+  { id: 'millbrook', name: 'Millbrook Village', x: 1800, y: 1330, kind: 'village' },
+  { id: 'waystone-pine', name: 'Pine Waystone', x: 620, y: 520, kind: 'waystone' },
+  { id: 'frosthaven', name: 'Frosthaven Hut', x: 3050, y: 430, kind: 'hut' },
+  { id: 'dock', name: 'Lakelight Dock', x: 760, y: 1980, kind: 'dock' },
+  { id: 'sandpost', name: 'Sandpost Camp', x: 2980, y: 1990, kind: 'camp' },
+  { id: 'belltower', name: 'Dawn Bell Tower', x: 1800, y: 300, kind: 'tower' },
+];
+
+// Decorations scattered per biome.
+const DECOR = [];
+(function scatterDecor() {
+  for (let i = 0; i < 900; i++) {
+    const x = rng() * WORLD_W, y = rng() * WORLD_H;
+    const b = biomeAt(x, y);
+    if (b === 'lake') continue;
+    const roll = rng();
+    let kind = 'grass';
+    if (b === 'forest') kind = roll < 0.72 ? 'pine' : (roll < 0.9 ? 'rock' : 'grass');
+    else if (b === 'meadow') kind = roll < 0.30 ? 'oak' : (roll < 0.55 ? 'flower' : (roll < 0.8 ? 'grass' : 'rock'));
+    else if (b === 'desert') kind = roll < 0.45 ? 'cactus' : (roll < 0.7 ? 'bone' : 'rock');
+    else if (b === 'snow') kind = roll < 0.5 ? 'firtree' : (roll < 0.75 ? 'rock' : 'grass');
+    DECOR.push({ x, y, kind, s: 0.8 + rng() * 0.5, sway: rng() * Math.PI * 2 });
+  }
+  DECOR.sort((a, b) => a.y - b.y);
+})();
+
+// Houses for the three settlements.
+const HOUSES = [];
+(function buildSettlements() {
+  const spots = [
+    [1660, 1240], [1930, 1230], [1700, 1470], [1960, 1460], [1800, 1180],
+    [2960, 340], [3140, 520],
+    [2880, 1900], [3080, 2080],
+  ];
+  for (const [x, y] of spots) HOUSES.push({ x, y, w: 92, h: 70, hue: 18 + rng() * 30 });
+})();
+
+// ---------- collectables & quests ----------
+const SHARDS = [];
+(function placeShards() {
+  const spots = [
+    [520, 420], [1080, 760], [2380, 620], [3220, 300], [3320, 1180], [3060, 2240],
+    [2380, 2060], [420, 2260], [620, 1620], [1420, 1980], [2160, 1080], [1800, 860],
+  ];
+  spots.forEach(([x, y], i) => SHARDS.push({ id: i, x, y, taken: false, bob: rng() * 6 }));
+})();
+const PEARLS = [
+  { x: 520, y: 1830, taken: false }, { x: 980, y: 2140, taken: false }, { x: 430, y: 2080, taken: false },
+];
+const NPCS = [
+  { id: 'mira', name: 'Elder Mira', x: 1830, y: 1290, color: '#8e5bb5', quest: 'shards',
+    lines: ['The Dawn Bell has been silent for a year, traveller.',
+            'Its twelve shards scattered across the vale when it fell.',
+            'Bring me word when you hold five — I will mend the clapper.'] },
+  { id: 'tom', name: 'Fisher Tom', x: 800, y: 1940, color: '#3f7fbf', quest: 'pearls',
+    lines: ['The lake hides three moon-pearls along its shore sparkles.',
+            'Fetch them for me and the dock horse is yours to ride.'] },
+  { id: 'rin', name: 'Scout Rin', x: 3010, y: 1940, color: '#c2543a', quest: 'waystones',
+    lines: ['Four waystones mark the old road: pine, frost, lake and sand.',
+            'Touch each one so caravans dare the vale again.'] },
+];
+const WAYSTONES = LANDMARKS.filter(l => ['waystone-pine', 'frosthaven', 'dock', 'sandpost'].includes(l.id));
+
+// ---------- game state ----------
+const state = {
+  mode: 'title',           // title | play | dialogue | won
+  time: 0,
+  dayT: 0.32,              // 0..1 day cycle
+  player: { x: 1800, y: 1420, vx: 0, vy: 0, face: 1, walk: 0, mounted: false, dashT: 0, dashCd: 0 },
+  birds: [],
+  horse: { x: 860, y: 1900 },
+  hearts: 5, stamina: 100,
+  shards: 0, pearls: 0,
+  quests: { shards: 'new', pearls: 'new', waystones: 'new' },
+  visited: new Set(),
+  clapper: false,
+  dialogue: null,
+  message: '', messageT: 0,
+  wisps: [],
+  startedAt: 0, wonAt: 0,
+  bigMap: false,
+};
+(function spawnWisps() {
+  for (let i = 0; i < 7; i++) state.wisps.push({ x: rng() * WORLD_W, y: rng() * WORLD_H, ph: rng() * 9, scared: 0 });
+})();
+// Ambient bird flocks drift across the sky and are drawn above the trees.
+(function spawnBirds() {
+  for (let i = 0; i < 4; i++) state.birds.push({ x: rng() * WORLD_W, y: 200 + rng() * 1400, vx: 22 + rng() * 18, ph: rng() * 9, n: 3 + Math.floor(rng() * 3) });
+})();
+
+function questTarget() {
+  // The compass always points at the most useful next place.
+  if (state.quests.shards === 'new') return { x: NPCS[0].x, y: NPCS[0].y, label: 'Elder Mira' };
+  if (state.quests.pearls === 'new') return { x: NPCS[1].x, y: NPCS[1].y, label: 'Fisher Tom' };
+  if (state.quests.waystones === 'new') return { x: NPCS[2].x, y: NPCS[2].y, label: 'Scout Rin' };
+  const nextStone = WAYSTONES.find(w => !state.visited.has(w.id));
+  if (state.quests.waystones === 'active' && nextStone) return { x: nextStone.x, y: nextStone.y, label: nextStone.name };
+  const nextShard = SHARDS.find(s => !s.taken);
+  if (nextShard) return { x: nextShard.x, y: nextShard.y, label: 'Dawn Shard' };
+  return { x: 1800, y: 300, label: 'Dawn Bell Tower' };
+}
+function say(text) { state.message = text; state.messageT = 4.5; }
+
+// ---------- audio (tiny synth, user-gesture safe) ----------
+let audioCtx = null;
+function chime(freq, dur) {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = freq; o.type = 'sine';
+    g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g).connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* silent on staging */ }
+}
+
+// ---------- input ----------
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if (state.mode === 'title' && (e.key === 'Enter' || e.key === ' ')) startGame();
+  else if (state.mode === 'dialogue' && (e.key.toLowerCase() === 'e' || e.key === 'Enter')) advanceDialogue();
+  else if (state.mode === 'play' && e.key.toLowerCase() === 'e') interact();
+  else if (state.mode === 'play' && e.key.toLowerCase() === 'm') state.bigMap = !state.bigMap;
+  else if (state.mode === 'won' && e.key === 'Enter') location.reload();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+function startGame() { state.mode = 'play'; state.startedAt = state.time; say('Follow the golden compass — speak with Elder Mira in Millbrook.'); }
+
+function near(x, y, r) { return Math.hypot(state.player.x - x, state.player.y - y) < r; }
+
+function interact() {
+  const p = state.player;
+  // Mount / dismount the dock horse once Tom's quest is done, or any time after meeting him.
+  if (!p.mounted && near(state.horse.x, state.horse.y, 52)) {
+    p.mounted = true; say('You mount Bramble the dock horse. Much faster!'); chime(520, 0.2); return;
+  }
+  if (p.mounted) { p.mounted = false; state.horse.x = p.x + 26; state.horse.y = p.y + 8; say('You dismount.'); return; }
+  for (const npc of NPCS) {
+    if (near(npc.x, npc.y, 58)) { openDialogue(npc); return; }
+  }
+  if (near(1800, 330, 90)) ringBell();
+}
+function openDialogue(npc) {
+  state.mode = 'dialogue';
+  state.dialogue = { npc, page: 0 };
+  if (state.quests[npc.quest] === 'new') state.quests[npc.quest] = 'active';
+}
+function advanceDialogue() {
+  const d = state.dialogue; if (!d) { state.mode = 'play'; return; }
+  d.page++;
+  if (d.page >= d.npc.lines.length) { state.dialogue = null; state.mode = 'play'; }
+}
+function ringBell() {
+  if (state.shards >= 12 && state.clapper) {
+    state.mode = 'won'; state.wonAt = state.time; chime(392, 0.8); setTimeout(() => chime(523, 0.9), 180); setTimeout(() => chime(659, 1.2), 360);
+  } else if (state.shards >= 12 && !state.clapper) say('The bell has no clapper — Elder Mira can mend it.');
+  else say('The Dawn Bell is cracked. It needs all 12 shards (' + state.shards + '/12).');
+}
+
+// ---------- update ----------
+function update(dt) {
+  state.time += dt;
+  state.dayT = (state.dayT + dt / 170) % 1;
+  if (state.messageT > 0) state.messageT -= dt;
+  if (state.mode !== 'play') return;
+  const p = state.player;
+  let mx = (keys['d'] || keys['arrowright'] ? 1 : 0) - (keys['a'] || keys['arrowleft'] ? 1 : 0);
+  let my = (keys['s'] || keys['arrowdown'] ? 1 : 0) - (keys['w'] || keys['arrowup'] ? 1 : 0);
+  const sprint = (keys['shift']) && state.stamina > 1 && !p.mounted;
+  let speed = p.mounted ? 335 : (sprint ? 265 : 168);
+  if (p.dashCd > 0) p.dashCd -= dt;
+  if (p.dashT > 0) { p.dashT -= dt; speed *= 1.9; }
+  if ((keys[' ']) && p.dashCd <= 0 && !p.mounted) { p.dashT = 0.22; p.dashCd = 0.85; chime(240, 0.08); scareWisps(); }
+  const len = Math.hypot(mx, my) || 1;
+  const inLake = biomeAt(p.x, p.y) === 'lake';
+  const effSpeed = inLake && !p.mounted ? speed * 0.45 : speed;
+  p.x += (mx / len) * effSpeed * dt; p.y += (my / len) * effSpeed * dt;
+  if (mx) p.face = mx;
+  if (mx || my) { p.walk += dt * (p.mounted ? 11 : 9); state.stamina = Math.max(0, state.stamina - (sprint ? 26 * dt : -9 * dt)); }
+  else state.stamina = Math.min(100, state.stamina + 14 * dt);
+  p.x = Math.max(30, Math.min(WORLD_W - 30, p.x));
+  p.y = Math.max(30, Math.min(WORLD_H - 30, p.y));
+  if (p.mounted) { state.horse.x = p.x; state.horse.y = p.y + 6; }
+
+  // Pickups.
+  for (const s of SHARDS) if (!s.taken && near(s.x, s.y, 34)) {
+    s.taken = true; state.shards++; chime(880, 0.35);
+    say('Dawn Shard ' + state.shards + ' / 12 gathered.');
+    if (state.shards === 5 && !state.clapper) say('Five shards! Return to Elder Mira for the clapper.');
+  }
+  for (const pl of PEARLS) if (!pl.taken && near(pl.x, pl.y, 32)) {
+    pl.taken = true; state.pearls++; chime(740, 0.3);
+    if (state.pearls >= 3 && state.quests.pearls === 'active') { state.quests.pearls = 'done'; say('All 3 moon-pearls! Bramble the horse is yours.'); }
+    else say('Moon-pearl ' + state.pearls + ' / 3.');
+  }
+  if (state.shards >= 5 && state.quests.shards === 'active' && near(NPCS[0].x, NPCS[0].y, 70) && !state.clapper) {
+    state.clapper = true; state.quests.shards = 'done'; chime(660, 0.4);
+    say('Elder Mira mends the bell clapper from your shards!');
+  }
+  for (const w of WAYSTONES) if (!state.visited.has(w.id) && near(w.x, w.y, 56)) {
+    state.visited.add(w.id); chime(590, 0.3);
+    say('Waystone lit: ' + w.name + ' (' + state.visited.size + '/4)');
+    if (state.visited.size >= 4 && state.quests.waystones === 'active') state.quests.waystones = 'done';
+  }
+  updateWisps(dt);
+  for (const b of state.birds) { b.x += b.vx * dt; if (b.x > WORLD_W + 80) { b.x = -80; b.y = 200 + rng() * 1400; } }
+}
+function drawBirds(c) {
+  ctx.strokeStyle = 'rgba(30,40,50,.8)'; ctx.lineWidth = 2;
+  for (const b of state.birds) for (let i = 0; i < b.n; i++) {
+    const x = b.x - c.x - i * 26, y = b.y - c.y + Math.sin(state.time * 2 + b.ph + i) * 5 + i * 7;
+    if (x < -30 || x > VIEW_W + 30 || y < -20 || y > VIEW_H + 20) continue;
+    const flap = Math.sin(state.time * 9 + b.ph + i * 1.3) * 4;
+    ctx.beginPath(); ctx.moveTo(x - 7, y - flap); ctx.quadraticCurveTo(x, y + 3, x, y); ctx.quadraticCurveTo(x, y + 3, x + 7, y - flap); ctx.stroke();
+  }
+  ctx.lineWidth = 1;
+}
+function scareWisps() { for (const w of state.wisps) if (Math.hypot(w.x - state.player.x, w.y - state.player.y) < 190) w.scared = 2.2; }
+function updateWisps(dt) {
+  const night = state.dayT > 0.72 || state.dayT < 0.06;
+  for (const w of state.wisps) {
+    if (w.scared > 0) w.scared -= dt;
+    const dx = state.player.x - w.x, dy = state.player.y - w.y, d = Math.hypot(dx, dy) || 1;
+    if (night && w.scared <= 0 && d < 430) {
+      w.x += (dx / d) * 74 * dt; w.y += (dy / d) * 74 * dt;
+      if (d < 30 && state.time % 1 < dt) { state.hearts = Math.max(0, state.hearts - 0.5); say('A night wisp nips you! Dash (Space) to scatter them.'); if (state.hearts <= 0) { state.hearts = 5; state.player.x = 1800; state.player.y = 1420; say('You wake up safe in Millbrook.'); } }
+    } else {
+      w.x += Math.sin(state.time * 0.7 + w.ph) * 14 * dt; w.y += Math.cos(state.time * 0.5 + w.ph) * 11 * dt;
+    }
+  }
+}
+
+// ---------- drawing helpers ----------
+const cv = document.getElementById('view'), ctx = cv.getContext('2d');
+function cam() {
+  return {
+    x: Math.max(0, Math.min(WORLD_W - VIEW_W, state.player.x - VIEW_W / 2)),
+    y: Math.max(0, Math.min(WORLD_H - VIEW_H, state.player.y - VIEW_H / 2)),
+  };
+}
+function rect(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); }
+function circle(x, y, r, c) { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill(); }
+function text(str, x, y, size, color, align, bold) {
+  ctx.fillStyle = color; ctx.font = (bold ? '700 ' : '') + size + 'px system-ui, sans-serif';
+  ctx.textAlign = align || 'left'; ctx.fillText(str, x, y);
+}
+
+function drawWorld(c) {
+  // Biome ground in tiles.
+  const tile = 120;
+  const x0 = Math.floor(c.x / tile) * tile, y0 = Math.floor(c.y / tile) * tile;
+  for (let gy = y0; gy < c.y + VIEW_H + tile; gy += tile)
+    for (let gx = x0; gx < c.x + VIEW_W + tile; gx += tile) {
+      const b = biomeAt(gx + tile / 2, gy + tile / 2);
+      rect(gx - c.x, gy - c.y, tile + 1, tile + 1, BIOME_FILL[b]);
+      if (b === 'lake') { ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.beginPath(); ctx.moveTo(gx - c.x + 14, gy - c.y + (gy / 60 % 2) * 30 + 18); ctx.lineTo(gx - c.x + 52, gy - c.y + (gy / 60 % 2) * 30 + 18); ctx.stroke(); }
+    }
+  // The old road: a pale route through every landmark.
+  ctx.strokeStyle = 'rgba(232,214,170,.75)'; ctx.lineWidth = 26; ctx.lineCap = 'round'; ctx.beginPath();
+  const route = [LANDMARKS[0], LANDMARKS[3], LANDMARKS[4], LANDMARKS[2], LANDMARKS[5], LANDMARKS[1], LANDMARKS[0]];
+  route.forEach((l, i) => { const px = l.x - c.x, py = l.y - c.y; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
+  ctx.stroke(); ctx.lineWidth = 1;
+  // Bridge over the lake outlet.
+  rect(1010 - c.x, 1750 - c.y, 150, 34, '#8a6844'); rect(1010 - c.x, 1744 - c.y, 150, 6, '#a37c50');
+  for (const d of DECOR) drawDecor(d, c);
+  for (const h of HOUSES) drawHouse(h, c);
+  for (const l of LANDMARKS) drawLandmark(l, c);
+  for (const pl of PEARLS) if (!pl.taken) { const bob = Math.sin(state.time * 3 + pl.x) * 3; circle(pl.x - c.x, pl.y - c.y + bob, 8, '#ffe9f6'); circle(pl.x - c.x - 2, pl.y - c.y + bob - 2, 3, '#ffffff'); }
+  for (const s of SHARDS) if (!s.taken) drawShard(s, c);
+  for (const npc of NPCS) drawNpc(npc, c);
+  if (!state.player.mounted) drawHorse(state.horse.x - c.x, state.horse.y - c.y);
+  for (const w of state.wisps) drawWisp(w, c);
+  drawPlayer(c);
+  drawBirds(c);
+  drawCampfire(c);
+}
+function drawCampfire(c) {
+  // The Sandpost campfire flickers beside Scout Rin's tent.
+  const x = 3036 - c.x, y = 1972 - c.y;
+  if (x < -40 || x > VIEW_W + 40 || y < -40 || y > VIEW_H + 40) return;
+  rect(x - 12, y + 4, 24, 5, '#5d4226');
+  const f = 10 + Math.sin(state.time * 11) * 3;
+  ctx.fillStyle = '#f28c28'; ctx.beginPath(); ctx.moveTo(x, y - f - 8); ctx.lineTo(x - 7, y + 5); ctx.lineTo(x + 7, y + 5); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ffd94d'; ctx.beginPath(); ctx.moveTo(x, y - f + 1); ctx.lineTo(x - 4, y + 5); ctx.lineTo(x + 4, y + 5); ctx.closePath(); ctx.fill();
+  circle(x, y, 34 + Math.sin(state.time * 7) * 4, 'rgba(242,140,40,.10)');
+}
+function drawDecor(d, c) {
+  const x = d.x - c.x, y = d.y - c.y; if (x < -70 || y < -70 || x > VIEW_W + 70 || y > VIEW_H + 70) return;
+  const s = d.s, sway = Math.sin(state.time * 1.4 + d.sway) * 2;
+  if (d.kind === 'pine' || d.kind === 'firtree') {
+    rect(x - 3 * s, y - 8 * s, 6 * s, 10 * s, '#6b4a2f');
+    ctx.fillStyle = d.kind === 'pine' ? '#2f6136' : '#5d7d8c';
+    ctx.beginPath(); ctx.moveTo(x + sway, y - 58 * s); ctx.lineTo(x - 22 * s, y - 6 * s); ctx.lineTo(x + 22 * s, y - 6 * s); ctx.closePath(); ctx.fill();
+    if (d.kind === 'firtree') { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.moveTo(x + sway, y - 58 * s); ctx.lineTo(x - 9 * s, y - 34 * s); ctx.lineTo(x + 9 * s, y - 34 * s); ctx.closePath(); ctx.fill(); }
+  } else if (d.kind === 'oak') {
+    rect(x - 4 * s, y - 16 * s, 8 * s, 18 * s, '#77552f');
+    circle(x + sway, y - 34 * s, 24 * s, '#5d8f3e'); circle(x - 16 * s, y - 22 * s, 15 * s, '#6da34a'); circle(x + 16 * s, y - 22 * s, 15 * s, '#548636');
+  } else if (d.kind === 'cactus') {
+    rect(x - 5 * s, y - 34 * s, 10 * s, 36 * s, '#4d8f57'); rect(x - 15 * s, y - 24 * s, 7 * s, 14 * s, '#4d8f57'); rect(x + 8 * s, y - 28 * s, 7 * s, 16 * s, '#4d8f57');
+  } else if (d.kind === 'flower') {
+    circle(x, y, 3.4, ['#e86a92', '#f2c14e', '#ffffff'][Math.floor(d.sway) % 3]); rect(x - 1, y, 2, 7, '#4d7d43');
+  } else if (d.kind === 'rock') {
+    ctx.fillStyle = '#9aa0a3'; ctx.beginPath(); ctx.ellipse(x, y, 13 * s, 8 * s, 0, 0, 7); ctx.fill();
+  } else if (d.kind === 'bone') {
+    ctx.strokeStyle = '#efe6cf'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y - 4, 10 * s, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke(); ctx.lineWidth = 1;
+  } else { // grass tuft
+    ctx.strokeStyle = 'rgba(60,110,50,.7)'; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 4, y - 9 * s); ctx.moveTo(x + 3, y); ctx.lineTo(x + 6, y - 10 * s); ctx.stroke();
+  }
+}
+function drawHouse(h, c) {
+  const x = h.x - c.x, y = h.y - c.y;
+  rect(x - h.w / 2, y - h.h / 2, h.w, h.h, '#e8dcc4');
+  ctx.fillStyle = '#a34d3a'; ctx.beginPath(); ctx.moveTo(x - h.w / 2 - 8, y - h.h / 2); ctx.lineTo(x, y - h.h / 2 - 30); ctx.lineTo(x + h.w / 2 + 8, y - h.h / 2); ctx.closePath(); ctx.fill();
+  rect(x - 11, y + 4, 22, 30, '#6b4a2f'); rect(x + 20, y - 16, 16, 16, '#ffe9a8');
+}
+function drawLandmark(l, c) {
+  const x = l.x - c.x, y = l.y - c.y;
+  if (l.kind === 'tower') {
+    rect(x - 30, y - 120, 60, 130, '#cfd4da'); rect(x - 38, y - 138, 76, 20, '#8e97a3');
+    ctx.fillStyle = '#f2c14e'; ctx.beginPath(); ctx.moveTo(x, y - 176); ctx.lineTo(x - 16, y - 138); ctx.lineTo(x + 16, y - 138); ctx.closePath(); ctx.fill();
+    circle(x, y - 108, 13, state.clapper && state.shards >= 12 ? '#ffd94d' : '#b9a44d');
+    text('DAWN BELL TOWER', x, y + 34, 14, '#ffffff', 'center', true);
+  } else if (l.kind === 'waystone') {
+    rect(x - 10, y - 44, 20, 48, '#aab3ba'); circle(x, y - 30, 6, state.visited.has(l.id) ? '#ffd94d' : '#5d6a72');
+    text(l.name, x, y + 24, 13, '#ffffff', 'center', true);
+  } else if (l.kind === 'dock') {
+    rect(x - 60, y - 6, 120, 12, '#8a6844'); rect(x - 60, y + 22, 120, 8, '#77552f');
+    text(l.name, x, y + 52, 13, '#ffffff', 'center', true);
+  } else if (l.kind === 'camp') {
+    ctx.fillStyle = '#e07840'; ctx.beginPath(); ctx.moveTo(x, y - 44); ctx.lineTo(x - 34, y + 8); ctx.lineTo(x + 34, y + 8); ctx.closePath(); ctx.fill();
+    text(l.name, x, y + 30, 13, '#ffffff', 'center', true);
+  } else if (l.kind === 'hut') {
+    text(l.name, x, y + 44, 13, '#5a6a75', 'center', true);
+  } else if (l.kind === 'village') {
+    text('✦ MILLBROOK ✦', x, y - 118, 17, '#ffffff', 'center', true);
+  }
+}
+function drawShard(s, c) {
+  const x = s.x - c.x, y = s.y - c.y + Math.sin(state.time * 2.4 + s.bob) * 5;
+  ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4);
+  ctx.fillStyle = '#ffd94d'; ctx.fillRect(-8, -8, 16, 16);
+  ctx.fillStyle = '#fff3b0'; ctx.fillRect(-4, -4, 8, 8); ctx.restore();
+  circle(x, y, 20 + Math.sin(state.time * 3) * 3, 'rgba(255,217,77,.18)');
+}
+function drawNpc(npc, c) {
+  const x = npc.x - c.x, y = npc.y - c.y + Math.sin(state.time * 2 + npc.x) * 1.5;
+  circle(x, y - 26, 9, '#f2c79b'); rect(x - 8, y - 18, 16, 24, npc.color);
+  if (state.quests[npc.quest] === 'new') text('!', x, y - 46, 20, '#ffd94d', 'center', true);
+  if (state.quests[npc.quest] === 'active') text('?', x, y - 46, 18, '#ffffff', 'center', true);
+  text(npc.name, x, y + 20, 12, '#ffffff', 'center', true);
+  if (near(npc.x, npc.y, 58) && state.mode === 'play') text('E — talk', x, y - 62, 13, '#ffe9a8', 'center', true);
+}
+function drawHorse(x, y) {
+  ctx.fillStyle = '#8a6844'; ctx.beginPath(); ctx.ellipse(x, y - 14, 24, 13, 0, 0, 7); ctx.fill();
+  circle(x + 24, y - 26, 9, '#8a6844'); rect(x - 18, y - 4, 5, 14, '#77552f'); rect(x + 12, y - 4, 5, 14, '#77552f');
+  ctx.strokeStyle = '#5d4226'; ctx.beginPath(); ctx.moveTo(x - 24, y - 18); ctx.quadraticCurveTo(x - 34, y - 8, x - 30, y + 2); ctx.stroke();
+}
+function drawWisp(w, c) {
+  const x = w.x - c.x, y = w.y - c.y + Math.sin(state.time * 3 + w.ph) * 4;
+  circle(x, y, 11, 'rgba(150,180,255,.85)'); circle(x - 3, y - 2, 2, '#10131f'); circle(x + 3, y - 2, 2, '#10131f');
+}
+function drawPlayer(c) {
+  const p = state.player, x = p.x - c.x, y = p.y - c.y;
+  const bob = (keys['w'] || keys['a'] || keys['s'] || keys['d']) && state.mode === 'play' ? Math.sin(p.walk * 6) * 2.4 : 0;
+  if (p.mounted) { drawHorse(x, y + 4); }
+  circle(x, y - 30 + bob, 9.5, '#f2c79b');                       // head
+  rect(x - 9, y - 22 + bob, 18, 24 - bob, '#3f7fbf');            // tunic
+  rect(x - 9, y - 22 + bob, 18, 6, '#f2c14e');                   // sash
+  ctx.strokeStyle = '#5d4226'; ctx.lineWidth = 3;                // staff
+  ctx.beginPath(); ctx.moveTo(x + p.face * 12, y - 20 + bob); ctx.lineTo(x + p.face * 16, y + 8); ctx.stroke(); ctx.lineWidth = 1;
+  circle(x + p.face * 12, y - 24 + bob, 4, '#ffd94d');
+}
+
+// ---------- HUD ----------
+function drawHud() {
+  // Top-left panel: hearts, stamina, shards.
+  rect(14, 14, 252, 86, 'rgba(12,16,28,.72)');
+  for (let i = 0; i < 5; i++) text(i < Math.ceil(state.hearts) ? '♥' : '♡', 28 + i * 24, 44, 21, '#ff6b81');
+  rect(28, 56, 160, 9, '#333a4d'); rect(28, 56, 160 * state.stamina / 100, 9, '#7fd069');
+  text('◆ Dawn Shards ' + state.shards + ' / 12', 28, 90, 15, '#ffd94d', 'left', true);
+  text('◈ Pearls ' + state.pearls + ' / 3', 168, 90, 15, '#ffe9f6', 'left', true);
+  // Clock.
+  const hh = Math.floor(state.dayT * 24), mm = Math.floor((state.dayT * 24 - hh) * 60);
+  text((state.dayT > 0.3 && state.dayT < 0.68 ? '☀' : '☾') + ' ' + String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0'), 1252, 40, 17, '#ffffff', 'right', true);
+  // Quest tracker.
+  rect(1010, 56, 256, 92, 'rgba(12,16,28,.72)');
+  text('QUESTS', 1026, 80, 13, '#9fb4d8', 'left', true);
+  text((state.quests.shards === 'done' ? '✓' : '·') + ' Mira: bell shards & clapper', 1026, 102, 13.5, '#e8ecf4');
+  text((state.quests.pearls === 'done' ? '✓' : '·') + ' Tom: 3 moon-pearls', 1026, 122, 13.5, '#e8ecf4');
+  text((state.quests.waystones === 'done' ? '✓' : '·') + ' Rin: waystones ' + state.visited.size + '/4', 1026, 142, 13.5, '#e8ecf4');
+  drawCompass(); drawMinimap();
+  if (state.messageT > 0 && state.message) {
+    ctx.globalAlpha = Math.min(1, state.messageT);
+    rect(340, 636, 600, 40, 'rgba(12,16,28,.8)'); text(state.message, 640, 662, 15, '#ffe9a8', 'center');
+    ctx.globalAlpha = 1;
+  }
+}
+function drawCompass() {
+  const t = questTarget(), p = state.player;
+  const ang = Math.atan2(t.y - p.y, t.x - p.x);
+  const cx = 640, cy = 44;
+  circle(cx, cy, 24, 'rgba(12,16,28,.72)');
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(ang);
+  ctx.fillStyle = '#ffd94d'; ctx.beginPath(); ctx.moveTo(16, 0); ctx.lineTo(-8, -6); ctx.lineTo(-8, 6); ctx.closePath(); ctx.fill(); ctx.restore();
+  text(t.label, cx, cy + 42, 12.5, '#ffe9a8', 'center', true);
+}
+function drawMinimap() {
+  const mw = 196, mh = 138, ox = VIEW_W - mw - 14, oy = VIEW_H - mh - 14;
+  rect(ox - 3, oy - 3, mw + 6, mh + 6, 'rgba(12,16,28,.8)');
+  const sx = mw / WORLD_W, sy = mh / WORLD_H;
+  for (let gy = 0; gy < WORLD_H; gy += 180) for (let gx = 0; gx < WORLD_W; gx += 180)
+    rect(ox + gx * sx, oy + gy * sy, 180 * sx + 1, 180 * sy + 1, BIOME_FILL[biomeAt(gx + 90, gy + 90)]);
+  for (const l of LANDMARKS) circle(ox + l.x * sx, oy + l.y * sy, 3, '#ffffff');
+  for (const s of SHARDS) if (!s.taken) circle(ox + s.x * sx, oy + s.y * sy, 2.4, '#ffd94d');
+  const p = state.player;
+  circle(ox + p.x * sx, oy + p.y * sy, 4.5, '#ff6b81'); circle(ox + p.x * sx, oy + p.y * sy, 7.5, 'rgba(255,107,129,.35)');
+  text('AURELIA VALE', ox + mw / 2, oy - 10, 11, '#cfd6e4', 'center', true);
+}
+function drawBigMap() {
+  rect(0, 0, VIEW_W, VIEW_H, 'rgba(10,13,24,.92)');
+  const mw = 900, mh = 630, ox = 190, oy = 45, sx = mw / WORLD_W, sy = mh / WORLD_H;
+  for (let gy = 0; gy < WORLD_H; gy += 90) for (let gx = 0; gx < WORLD_W; gx += 90)
+    rect(ox + gx * sx, oy + gy * sy, 90 * sx + 1, 90 * sy + 1, BIOME_FILL[biomeAt(gx + 45, gy + 45)]);
+  for (const l of LANDMARKS) { circle(ox + l.x * sx, oy + l.y * sy, 5, '#fff'); text(l.name, ox + l.x * sx, oy + l.y * sy - 12, 13, '#fff', 'center', true); }
+  circle(ox + state.player.x * sx, oy + state.player.y * sy, 7, '#ff6b81');
+  text('— the Vale of Aurelia —  (M to close)', 640, 706, 15, '#cfd6e4', 'center');
+}
+
+// ---------- screens ----------
+function drawTitle() {
+  const grad = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  grad.addColorStop(0, '#2c4a73'); grad.addColorStop(0.55, '#7fae56'); grad.addColorStop(1, '#4d7d43');
+  rect(0, 0, VIEW_W, VIEW_H, grad);
+  // Distant tower + bell silhouette.
+  rect(606, 150, 68, 210, '#232c3d'); circle(640, 138, 22, '#ffd94d');
+  for (let i = 0; i < 26; i++) { const x = (i * 173 + SEED * 31) % VIEW_W; circle(x, 470 + (i * 37) % 180, 26 + (i % 4) * 9, 'rgba(47,97,54,.85)'); }
+  text('AURELIA VALE', 640, 448, 64, '#ffffff', 'center', true);
+  text('— Shards of the Dawn Bell —', 640, 492, 24, '#ffe9a8', 'center');
+  text('Cross five biomes on foot or horseback · help three villagers · gather 12 Dawn Shards · ring the bell', 640, 548, 16.5, '#e8ecf4', 'center');
+  rect(490, 580, 300, 52, '#f2c14e'); text('Press ENTER to explore', 640, 614, 19, '#232c3d', 'center', true);
+}
+function drawDialogue() {
+  drawWorld(cam()); drawHud();
+  const d = state.dialogue; if (!d) return;
+  rect(140, 520, 1000, 150, 'rgba(12,16,28,.92)'); rect(140, 520, 1000, 4, '#f2c14e');
+  text(d.npc.name, 176, 562, 18, '#ffd94d', 'left', true);
+  text(d.npc.lines[d.page], 176, 602, 18.5, '#ffffff');
+  text('E ▸', 1104, 648, 15, '#9fb4d8', 'right');
+}
+function drawWon() {
+  drawWorld(cam());
+  rect(0, 0, VIEW_W, VIEW_H, 'rgba(20,16,4,.55)');
+  for (let i = 0; i < 60; i++) { const x = (i * 211 + 40) % VIEW_W, y = (i * 97) % 300; circle(x, y + Math.sin(state.time * 2 + i) * 6, 3, '#ffd94d'); }
+  text('♪ THE DAWN BELL RINGS ♪', 640, 300, 44, '#ffd94d', 'center', true);
+  text('Dawn returns to Aurelia Vale. The caravans will sing of this morning.', 640, 352, 19, '#ffffff', 'center');
+  const mins = Math.floor((state.wonAt - state.startedAt) / 60), secs = Math.floor((state.wonAt - state.startedAt) % 60);
+  text('Shards 12/12 · Pearls ' + state.pearls + '/3 · Waystones ' + state.visited.size + '/4 · Time ' + mins + ':' + String(secs).padStart(2, '0'), 640, 402, 17, '#e8ecf4', 'center');
+  text('Press ENTER to wander again', 640, 452, 15, '#cfd6e4', 'center');
+}
+function drawNightTint() {
+  const night = state.dayT > 0.70 || state.dayT < 0.05;
+  const dusk = (state.dayT > 0.58 && state.dayT <= 0.70) || (state.dayT >= 0.05 && state.dayT < 0.16);
+  if (night) rect(0, 0, VIEW_W, VIEW_H, 'rgba(16,20,52,.34)');
+  else if (dusk) rect(0, 0, VIEW_W, VIEW_H, 'rgba(240,140,60,.13)');
+}
+
+// ---------- main loop ----------
+let lastTs = 0;
+function frame(ts) {
+  const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016); lastTs = ts;
+  update(dt);
+  if (state.mode === 'title') drawTitle();
+  else if (state.mode === 'dialogue') drawDialogue();
+  else if (state.mode === 'won') drawWon();
+  else { drawWorld(cam()); drawNightTint(); drawHud(); if (state.bigMap) drawBigMap(); }
+  requestAnimationFrame(frame);
+}
+
+// ---------- screenshot staging (?shot=...) ----------
+(function stageShot() {
+  const shot = params.get('shot');
+  if (!shot) return;
+  state.mode = 'play'; state.startedAt = 0;
+  if (shot === 'start') { state.mode = 'title'; }
+  else if (shot === 'play') {
+    state.player.x = 1740; state.player.y = 1420; state.shards = 3; state.quests.shards = 'active'; state.dayT = 0.38;
+    SHARDS[8].taken = SHARDS[9].taken = SHARDS[11].taken = true;
+  } else if (shot === 'quest') {
+    state.player.x = 2940; state.player.y = 2010; state.player.mounted = false;
+    state.quests.waystones = 'active'; state.visited.add('waystone-pine'); state.shards = 6; state.dayT = 0.44;
+    state.mode = 'dialogue'; state.dialogue = { npc: NPCS[2], page: 0 };
+  } else if (shot === 'end') {
+    state.player.x = 1800; state.player.y = 430; state.shards = 12; state.clapper = true;
+    state.pearls = 3; state.visited = new Set(['waystone-pine', 'frosthaven', 'dock', 'sandpost']);
+    state.quests = { shards: 'done', pearls: 'done', waystones: 'done' }; state.dayT = 0.30;
+    state.mode = 'won'; state.wonAt = 754; state.startedAt = 0;
+  }
+})();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
